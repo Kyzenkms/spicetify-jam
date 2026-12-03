@@ -117,9 +117,19 @@ spicetify apply
 
 ## Updating
 
-Run the [quick installer](#quick-install-recommended) again, then restart Spotify. Both the host and guests should update before using the new invite links.
+Run the installer one-liner again, then restart Spotify. Both the host and guests should update before using the new invite links.
 
-An **Update available** banner appears in the Jam panel when a newer version is detected. On an older installation, restart Spotify to check. Updates are installed by running the installer, not by clicking the banner alone.
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/Kyzenkms/spicetify-jam/main/install.ps1 | iex
+```
+
+**Linux / macOS:**
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Kyzenkms/spicetify-jam/main/install.sh)
+```
+
+An **Update available** banner appears in the Jam panel when a newer version is detected. On an older installation, restart Spotify to check. Updates are installed by running the one-liner above, not by clicking the banner alone.
 
 <details>
 <summary>Updating a manual installation</summary>
