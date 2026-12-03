@@ -101,6 +101,14 @@ const getTrack = (): TrackInfo | null => {
 
 const extractTrack = (t: any, isManual = false): TrackInfo => {
     if (!t) return { title: '?', artist: '?', artUrl: '', uri: '', uid: '' };
+    const data = t?.contextTrack || t?.track || t || {};
+    const meta = data?.metadata || t?.metadata || {};
+    const detectedManual =
+        isManual ||
+        t?.provider === 'queue' ||
+        data?.provider === 'queue' ||
+        meta?.is_queued === 'true' ||
+        t?.metadata?.is_queued === 'true';
     // If already extracted, return it with isManual preserved
     if (typeof t.title === 'string' && typeof t.artist === 'string' && t.uri) {
         return {
@@ -109,18 +117,16 @@ const extractTrack = (t: any, isManual = false): TrackInfo => {
             artUrl: t.artUrl || '',
             uri: t.uri,
             uid: t.uid || '',
-            isManual: t.isManual !== undefined ? t.isManual : isManual,
+            isManual: t.isManual !== undefined ? t.isManual : detectedManual,
             addedBy: t.addedBy
         };
     }
-    const data = t?.contextTrack || t?.track || t || {};
-    const meta = data?.metadata || t?.metadata || {};
     const title = data.name || meta.name || meta.title || t.name || t.title || '?';
     const artist = (data.artists?.[0]?.name) || meta.artist_name || meta.album_artist || t.artist_name || t.artist || '?';
     const artUrl = fmtImg(meta.image_xlarge_url || meta.image_large_url || meta.image_url || data.album?.images?.[0]?.url || t.imageUrl || meta.thumbnail_url || t.artUrl);
     const uri = data.uri || t.uri || '';
     const uid = data.uid || t.uid || '';
-    return { title, artist, artUrl, uri, uid, isManual };
+    return { title, artist, artUrl, uri, uid, isManual: detectedManual };
 };
 
 const getQueue = async (): Promise<TrackInfo[]> => {
@@ -196,19 +202,35 @@ const moveTrackNative = async (movedTrack?: TrackInfo, targetTrack?: TrackInfo, 
     return false;
 };
 
+// Add tracks sequentially to Spotify's native queue using single-item RPCs,
+// which avoids stale queueRevision conflicts immediately after a track switch.
+const addTracksToNativeQueue = async (tracks: TrackInfo[]) => {
+    for (const t of tracks) {
+        if (!t.uri) continue;
+        try { await Spicetify.addToQueue([{ uri: t.uri }]); } catch {}
+    }
+};
+
 // Rewrite Spotify's native manual queue to match `tracks`. Removals are
 // per-track: a single batched removeFromQueue rejects wholesale when any entry
 // (e.g. a context track that was never in the manual queue) can't be removed,
 // and the re-add would then duplicate every track still in the queue.
 const rewriteNativeQueue = async (tracks: TrackInfo[]) => {
-    for (const t of tracks) {
+    let toRemove = tracks;
+    try {
+        const res = await (Spicetify as any).Platform?.PlayerAPI?.getQueue();
+        if (res && Array.isArray(res.queued)) {
+            const trackUris = new Set(tracks.map(t => t.uri).filter(Boolean));
+            toRemove = res.queued
+                .map((t: any) => extractTrack(t, true))
+                .filter((t: TrackInfo) => t.uri && trackUris.has(t.uri));
+        }
+    } catch {}
+    for (const t of toRemove) {
         if (!t.uri) continue;
         try { await Spicetify.removeFromQueue([{ uri: t.uri, uid: t.uid } as any]); } catch {}
     }
-    for (const t of tracks) {
-        if (!t.uri) continue;
-        try { await Spicetify.addToQueue([{ uri: t.uri }]); } catch {}
-    }
+    await addTracksToNativeQueue(tracks);
 };
 
 const Ctx = createContext<JamState | undefined>(undefined);
@@ -268,6 +290,12 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
     const seekTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
     const ctxMenuItem = useRef<any>(null);
     const pendingQueueRestore = useRef<TrackInfo[]>([]);
+    const pendingManualRestore = useRef<TrackInfo[]>([]);
+    const restoringQueue = useRef<boolean>(false);
+    const songTransitioning = useRef<boolean>(false);
+    const lastSongChangeTs = useRef<number>(0);
+    const emptyQueueRetries = useRef<number>(0);
+    const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const queueRef = useRef<TrackInfo[]>([]);
     // Timestamp of the last manual queue reorder — refreshQueue skips Spotify fetch
     // for 15 s after a drag-drop so the reordered queue is not immediately overwritten.
@@ -424,6 +452,8 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
 
     const refreshQueue = useCallback(async () => {
         if (!refs.current.isHost) return;
+        // Skip while a native queue restore or songchange transition is in flight
+        if (restoringQueue.current || songTransitioning.current) return;
         // Don't overwrite a manually reordered queue for 15 seconds
         if (Date.now() - queueUserOrdered.current < 15000) return;
         // A playUri transition is mid-flight; the restore will refresh when done
@@ -433,7 +463,65 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
         // so the Jam queue always matches what a native "next" will actually
         // play. Manual reorders are protected by the 15s lock above and synced
         // back into the native queue by moveInQueue.
-        const spotifyQueue = (await getQueue()).filter(t => !removedUris.current.has(t.uri!));
+        let spotifyQueue = (await getQueue()).filter(t => !removedUris.current.has(t.uri!));
+
+        // Guard against Spotify's transient empty queue during track/context
+        // transitions BEFORE deciding any manual tracks were lost, so we don't
+        // re-add tracks that Spotify simply hasn't emitted yet.
+        if (
+            spotifyQueue.length === 0 &&
+            queueRef.current.length > 0 &&
+            Date.now() - lastSongChangeTs.current < 2500 &&
+            emptyQueueRetries.current < 2
+        ) {
+            emptyQueueRetries.current++;
+            if (refreshTimer.current) clearTimeout(refreshTimer.current);
+            refreshTimer.current = setTimeout(refreshQueue, 600);
+            return;
+        }
+        emptyQueueRetries.current = 0;
+
+        // If a song not in the queue was played and Spotify cleared any manually
+        // queued tracks without them being played or removed, restore them now.
+        if (pendingManualRestore.current.length > 0) {
+            const expectedManual = pendingManualRestore.current;
+            pendingManualRestore.current = [];
+
+            const remainingCounts = new Map<string, number>();
+            for (const t of spotifyQueue) {
+                if (t.uri) remainingCounts.set(t.uri, (remainingCounts.get(t.uri) || 0) + 1);
+            }
+
+            const missing: TrackInfo[] = [];
+            for (const t of expectedManual) {
+                if (!t.uri) continue;
+                const count = remainingCounts.get(t.uri) || 0;
+                if (count > 0) {
+                    remainingCounts.set(t.uri, count - 1);
+                } else {
+                    missing.push(t);
+                }
+            }
+
+            if (missing.length > 0) {
+                restoringQueue.current = true;
+                try {
+                    await addTracksToNativeQueue(missing);
+                } finally {
+                    restoringQueue.current = false;
+                }
+                await new Promise(r => setTimeout(r, 300));
+                const refreshed = (await getQueue()).filter(t => !removedUris.current.has(t.uri!));
+                if (refreshed.length > 0) {
+                    spotifyQueue = refreshed;
+                } else {
+                    spotifyQueue = [...missing, ...spotifyQueue];
+                    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+                    refreshTimer.current = setTimeout(refreshQueue, 800);
+                }
+            }
+        }
+
         const currentQueue = queueRef.current;
 
         // Merge "added by" attribution from guests or host back into the refreshed queue
@@ -506,6 +594,8 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
             // the uri so refreshes filter it and songchange skips it.
             removedUris.current.add(uri);
             addedByMap.current.delete(uri); // clear attribution when removed
+            pendingQueueRestore.current = pendingQueueRestore.current.filter(t => t.uri !== uri);
+            pendingManualRestore.current = pendingManualRestore.current.filter(t => t.uri !== uri);
             const newQueue = queueRef.current.filter(t => t.uri !== uri);
             setQueue(newQueue);
             broadcast({ type: 'Q', queue: newQueue });
@@ -554,26 +644,41 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
         }, 150);
     }, [broadcast, hostConn]);
 
-    const jumpToTrack = useCallback((uri: string) => {
-        if (refs.current.isHost) {
-            refs.current.targetUri = uri;
-            const idx = queueRef.current.findIndex(t => t.uri === uri);
-            if (idx >= 0) {
-                pendingQueueRestore.current = queueRef.current.slice(idx + 1);
-                const newQueue = queueRef.current.slice(idx + 1);
-                setQueue(newQueue);
-                broadcast({ type: 'Q', queue: newQueue });
-            }
+    // Play a URI on the host while preserving either the remaining Jam queue
+    // (if the track is in the queue) or the entire Jam queue (if it is not).
+    const playHostUri = useCallback((uri: string) => {
+        if (!uri) return;
+        const curUri = Spicetify.Player.data?.item?.uri;
+        const idx = queueRef.current.findIndex(t => t.uri === uri);
+        const remaining = idx >= 0 ? queueRef.current.slice(idx + 1) : [...queueRef.current];
+        refs.current.targetUri = uri;
+        if (idx >= 0) {
+            setQueue(remaining);
+            broadcast({ type: 'Q', queue: remaining });
+        }
+        // Only arm pendingQueueRestore when the track actually changes so
+        // songchange fires to execute and clear it.
+        if (curUri !== uri) {
+            pendingQueueRestore.current = remaining;
             // Lock the Jam queue so the 5s refreshQueue doesn't replace it with
             // the standalone track's autoplay/radio before the restore finishes
             queueUserOrdered.current = Date.now();
-            Spicetify.Player.playUri(uri);
+        }
+        Spicetify.Player.playUri(uri).catch(() => {
+            pendingQueueRestore.current = [];
+            queueUserOrdered.current = 0;
+        });
+    }, [broadcast]);
+
+    const jumpToTrack = useCallback((uri: string) => {
+        if (refs.current.isHost) {
+            playHostUri(uri);
         }
         else if (refs.current.guestControls) { 
             const c = hostConn(); 
             if (c?.open) c.send({ type: 'CMD', a: 'playuri', uri }); 
         }
-    }, [hostConn, broadcast]);
+    }, [hostConn, playHostUri]);
 
     const seekTo = useCallback((ms: number) => {
         if (refs.current.isHost) { 
@@ -639,7 +744,10 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                 // so the native next button keeps following the Jam queue.
                 pendingQueueRestore.current = newQueue;
                 queueUserOrdered.current = Date.now();
-                Spicetify.Player.playUri(nextTrack.uri!);
+                Spicetify.Player.playUri(nextTrack.uri!).catch(() => {
+                    pendingQueueRestore.current = [];
+                    queueUserOrdered.current = 0;
+                });
             }
         } else {
             Spicetify.Player.next();
@@ -703,10 +811,16 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
         reconnectAttempt.current = 0;
         if (reconnectTimer.current) { clearTimeout(reconnectTimer.current); reconnectTimer.current = null; }
         if (songDebounce.current) { clearTimeout(songDebounce.current); songDebounce.current = null; }
+        if (refreshTimer.current) { clearTimeout(refreshTimer.current); refreshTimer.current = null; }
         seekTimers.current.forEach(clearTimeout); 
         seekTimers.current = [];
         cmdThrottle.current.clear();
         pendingQueueRestore.current = [];
+        pendingManualRestore.current = [];
+        restoringQueue.current = false;
+        songTransitioning.current = false;
+        lastSongChangeTs.current = 0;
+        emptyQueueRetries.current = 0;
         removedUris.current.clear();
     }, []);
 
@@ -734,7 +848,9 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                 const all = buildMembers(); 
                 setMembers(all);
                 conn.send({
-                    type: 'INIT', np: getTrack(), queue: await getQueue(), host: cachedUser.current.name,
+                    type: 'INIT', np: getTrack(),
+                    queue: queueRef.current.length > 0 ? queueRef.current : await getQueue(),
+                    host: cachedUser.current.name,
                     gc: r.guestControls, playing: Spicetify.Player.isPlaying(), members: all,
                     progress: Spicetify.Player.getProgress(), duration: Spicetify.Player.getDuration()
                 });
@@ -761,18 +877,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                 else if (d.a === 'next') playNextInJamQueue();
                 else if (d.a === 'back') Spicetify.Player.back();
                 else if (d.a === 'seek') Spicetify.Player.seek(d.pos);
-                else if (d.a === 'playuri') {
-                    const idx = queueRef.current.findIndex(t => t.uri === d.uri);
-                    if (idx >= 0) {
-                        pendingQueueRestore.current = queueRef.current.slice(idx + 1);
-                        const newQueue = queueRef.current.slice(idx + 1);
-                        setQueue(newQueue);
-                        broadcast({ type: 'Q', queue: newQueue });
-                    }
-                    refs.current.targetUri = d.uri;
-                    queueUserOrdered.current = Date.now();
-                    Spicetify.Player.playUri(d.uri);
-                }
+                else if (d.a === 'playuri') playHostUri(d.uri);
                 break;
             // Guest requests queue reorder — throttled (800ms) + host runs the real moveInQueue
             case 'MOVE_Q': {
@@ -944,7 +1049,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                 }
                 break;
         }
-    }, [broadcast, leaveJam, addToQueue, removeFromQueue, buildMembers, moveInQueue, playNextInJamQueue]);
+    }, [broadcast, leaveJam, addToQueue, removeFromQueue, buildMembers, moveInQueue, playNextInJamQueue, playHostUri]);
     // Keep the ref in sync so setupConn's permanent handler always dispatches
     // to the latest onData closure (fixes stale ADD_Q / ADD on reconnects).
     onDataRef.current = onData;
@@ -1104,6 +1209,11 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
     useEffect(() => {
         if (!connected) return;
         const onSong = () => {
+            if (refs.current.isHost) {
+                songTransitioning.current = true;
+                lastSongChangeTs.current = Date.now();
+                if (refreshTimer.current) { clearTimeout(refreshTimer.current); refreshTimer.current = null; }
+            }
             if (songDebounce.current) clearTimeout(songDebounce.current);
             songDebounce.current = setTimeout(() => {
                 const uri = Spicetify.Player.data?.item?.uri;
@@ -1113,6 +1223,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                     // plays (targetUri already set to it) are respected.
                     if (uri && uri !== refs.current.targetUri && removedUris.current.has(uri)) {
                         removedUris.current.delete(uri);
+                        songTransitioning.current = false;
                         playNextInJamQueue();
                         return;
                     }
@@ -1125,16 +1236,50 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                     if (pendingQueueRestore.current.length > 0) {
                         const restore = pendingQueueRestore.current;
                         pendingQueueRestore.current = [];
+                        pendingManualRestore.current = [];
+                        restoringQueue.current = true;
                         (async () => {
-                            await rewriteNativeQueue(restore);
-                            // Song changed: reset dirty flag so fresh queue is fetched
-                            queueUserOrdered.current = 0;
-                            setTimeout(refreshQueue, 1000);
+                            try {
+                                await rewriteNativeQueue(restore);
+                            } finally {
+                                restoringQueue.current = false;
+                                songTransitioning.current = false;
+                                queueUserOrdered.current = 0;
+                            }
+                            if (refreshTimer.current) clearTimeout(refreshTimer.current);
+                            refreshTimer.current = setTimeout(refreshQueue, 1000);
                         })();
                     } else {
+                        // Snapshot manually queued tracks before refreshQueue runs when a song
+                        // outside the queue starts playing so Spotify clearing them never wipes
+                        // the user's queued songs.
+                        const wasInQueue = !!uri && queueRef.current.some(tr => tr.uri === uri);
+                        if (!wasInQueue) {
+                            const manualSnapshot = queueRef.current.filter(
+                                tr => (tr.isManual || (tr.uri ? addedByMap.current.has(tr.uri) : false)) &&
+                                    tr.uri && tr.uri !== uri && !removedUris.current.has(tr.uri)
+                            );
+                            if (manualSnapshot.length > 0) {
+                                const seenKeys = new Set(
+                                    pendingManualRestore.current.map(tr => tr.uid || tr.uri!)
+                                );
+                                pendingManualRestore.current = [
+                                    ...pendingManualRestore.current.filter(tr => tr.uri && tr.uri !== uri && !removedUris.current.has(tr.uri)),
+                                    ...manualSnapshot.filter(tr => !seenKeys.has(tr.uid || tr.uri!))
+                                ];
+                            }
+                        } else {
+                            pendingManualRestore.current = pendingManualRestore.current.filter(
+                                tr => tr.uri && tr.uri !== uri && !removedUris.current.has(tr.uri)
+                            );
+                        }
                         // Song changed: reset dirty flag so fresh queue is fetched
                         queueUserOrdered.current = 0;
-                        setTimeout(refreshQueue, 600);
+                        if (refreshTimer.current) clearTimeout(refreshTimer.current);
+                        refreshTimer.current = setTimeout(() => {
+                            songTransitioning.current = false;
+                            refreshQueue();
+                        }, 600);
                     }
                 } else {
                     // Suppress the songchange event fired by a programmatic playUri call
@@ -1269,6 +1414,9 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
             Spicetify.Player.removeEventListener('onplaypause', onPP); 
             if (qi) clearInterval(qi); 
             if (driftI) clearInterval(driftI); 
+            if (songDebounce.current) { clearTimeout(songDebounce.current); songDebounce.current = null; }
+            if (refreshTimer.current) { clearTimeout(refreshTimer.current); refreshTimer.current = null; }
+            songTransitioning.current = false;
         };
     }, [connected, isHost, broadcast, refreshQueue, hostConn, playNextInJamQueue]);
 
