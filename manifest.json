@@ -1,7 +1,7 @@
 {
   "name": "Spicetify Jam",
   "version": "1.4.2",
-  "patch": 1,
+  "patch": 2,
   "description": "Real-time social listening sessions. Sync Spotify playback with friends via P2P \u2014 shared queue with per-user attribution, collapsible listeners panel, live avatars, and instant sync.",
   "main": "dist/spicetify-jam.js",
   "preview": "assets/logo.png",
