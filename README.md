@@ -12,7 +12,7 @@
   <br /><br />
 
   <a href="https://github.com/Kyzenkms/spicetify-jam/releases">
-    <img src="https://img.shields.io/badge/version-1.4.2-1db954?style=for-the-badge&logo=spotify&logoColor=white" alt="Version 1.4.2" />
+    <img src="https://img.shields.io/badge/version-1.4.3-1db954?style=for-the-badge&logo=spotify&logoColor=white" alt="Version 1.4.3" />
   </a>
   <a href="https://spicetify.app">
     <img src="https://img.shields.io/badge/built%20for-Spicetify-191414?style=for-the-badge" alt="Built for Spicetify" />
@@ -38,13 +38,12 @@
 
 <img src="https://capsule-render.vercel.app/api?type=rect&color=0:14833b,50:1db954,100:1ed760&height=2&width=100%" width="100%" alt="divider" />
 
-## What's New in v1.4.2
+## What's New in v1.4.3
 
-- **Direct Invite Links** — Click **Copy Link** to share an HTTPS invite that launches Spotify Desktop and joins your Jam directly.
-- **QR Codes** — Scannable invites open the invite page with a one-click join button and fallback 6-character code.
-- **Non-Disruptive Join** — Joining restores your previous Spotify page so your music and search bar stay clean.
-- **Queue Protection (`patch 1`)** — Playing a song outside the queue no longer clears your queued tracks.
-- **In-App Update Alerts** — The Jam panel notifies you automatically when a newer release is available.
+- **Guest Song Requests Fixed** — Guest **Add to Jam** requests now queue reliably via Spotify's `PlayerAPI`, preserve guest attribution, broadcast properly on early joins, and confirm back to the guest (or show the exact error if Spotify rejects the add).
+- **Queue Protection** — Playing a song outside the queue no longer clears your queued tracks.
+- **Spicetify Marketplace Support** — Listed directly in **Marketplace → Extensions** with proper `main` entrypoint metadata.
+- **Direct Invite Links & QR Codes** — One-click HTTPS invites launch Spotify Desktop and join without disrupting your current page, plus automatic update alerts.
 
 <img src="https://capsule-render.vercel.app/api?type=rect&color=0:14833b,50:1db954,100:1ed760&height=2&width=100%" width="100%" alt="divider" />
 
