@@ -171,7 +171,7 @@ const getQueue = async (): Promise<TrackInfo[]> => {
         const seen = new Set<string>();
         return tracks.filter((t: TrackInfo) => {
             if (!t.uri || seen.has(t.uid || t.uri!)) return false;
-            if (t.title === '?' && t.artist === '?') return false;
+            if (!t.isManual && t.title === '?' && t.artist === '?') return false;
             seen.add(t.uid || t.uri!);
             return true;
         }).slice(0, 40);
@@ -202,12 +202,32 @@ const moveTrackNative = async (movedTrack?: TrackInfo, targetTrack?: TrackInfo, 
     return false;
 };
 
+// Enqueue URIs one by one via Spotify's PlayerAPI (emitting native queue events
+// and avoiding stale queueRevision conflicts), falling back to Spicetify.addToQueue.
+const enqueueNative = async (uris: string[]): Promise<void> => {
+    const clean = uris.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+    if (clean.length === 0) throw new Error('No valid tracks to queue');
+    const playerApi = (Spicetify as any).Platform?.PlayerAPI;
+    const usePlayerApi = typeof playerApi?.addToQueue === 'function';
+    const useLegacy = !usePlayerApi && typeof Spicetify.addToQueue === 'function';
+    if (!usePlayerApi && !useLegacy) {
+        throw new Error('Spotify queue API unavailable');
+    }
+    for (const uri of clean) {
+        if (usePlayerApi) {
+            await playerApi.addToQueue([{ uri }]);
+        } else {
+            await Spicetify.addToQueue([{ uri }]);
+        }
+    }
+};
+
 // Add tracks sequentially to Spotify's native queue using single-item RPCs,
 // which avoids stale queueRevision conflicts immediately after a track switch.
 const addTracksToNativeQueue = async (tracks: TrackInfo[]) => {
     for (const t of tracks) {
         if (!t.uri) continue;
-        try { await Spicetify.addToQueue([{ uri: t.uri }]); } catch {}
+        try { await enqueueNative([t.uri]); } catch {}
     }
 };
 
@@ -538,34 +558,94 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
             }
             return by ? { ...t, addedBy: by } : t;
         });
-        if (JSON.stringify(queueWithAttr.map(t => t.uri)) !== JSON.stringify(currentQueue.map(t => t.uri))) {
+        const queueSig = (list: TrackInfo[]) => JSON.stringify(list.map(t => [t.uri, t.addedBy?.name || '', t.title === '?' ? '?' : '']));
+        if (queueSig(queueWithAttr) !== queueSig(currentQueue)) {
             setQueue(queueWithAttr);
             broadcast({ type: 'Q', queue: queueWithAttr });
         }
     }, [broadcast]);
 
-    const addToQueue = useCallback(async (uris: string | string[]) => {
-        const uriArray = Array.isArray(uris) ? uris : [uris];
+    const addToQueue = useCallback(async (
+        uris: string | string[],
+        requestedBy?: { name: string; image: string },
+        replyConn?: DataConnection
+    ) => {
+        const uriArray = (Array.isArray(uris) ? uris : [uris])
+            .filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+        if (uriArray.length === 0) return;
+
+        const sendAck = (ok: boolean, error?: string) => {
+            if (!replyConn?.open) return;
+            uriArray.forEach(uri => {
+                try { replyConn.send({ type: 'ADD_Q_ACK', uri, ok, ...(error ? { error } : {}) }); } catch {}
+            });
+        };
+
         if (refs.current.isHost) {
             try {
-                if (!cachedUser.current.name || cachedUser.current.name === 'Listener') {
+                if (!requestedBy && (!cachedUser.current.name || cachedUser.current.name === 'Listener')) {
                     cachedUser.current = await fetchUserAsync();
                 }
-                const hostUser = {
-                    name: cachedUser.current.name || 'Host',
-                    image: cachedUser.current.image || ''
-                };
+                const attr = requestedBy
+                    ? { name: requestedBy.name || 'Guest', image: requestedBy.image || '' }
+                    : { name: cachedUser.current.name || 'Host', image: cachedUser.current.image || '' };
                 uriArray.forEach(u => {
                     removedUris.current.delete(u);
-                    addedByMap.current.set(u, hostUser);
+                    // Preserve guest attribution when handling ADD_Q instead of overwriting with hostUser
+                    addedByMap.current.set(u, attr);
                 });
-                await Spicetify.addToQueue(uriArray.map(uri => ({ uri })));
-                Spicetify.showNotification(uriArray.length > 1 ? `Added ${uriArray.length} tracks!` : 'Added!');
+                await enqueueNative(uriArray);
+                // If a playUri transition restore is mid-flight, keep the newly requested
+                // tracks in the restore snapshot so they aren't wiped after songchange.
+                if (pendingQueueRestore.current.length > 0) {
+                    const existing = new Set(pendingQueueRestore.current.map(t => t.uri));
+                    uriArray.forEach(uri => {
+                        if (!existing.has(uri)) {
+                            pendingQueueRestore.current.push({
+                                title: '?', artist: '?', artUrl: '', uri, isManual: true, addedBy: attr
+                            });
+                            existing.add(uri);
+                        }
+                    });
+                }
+
+                // Wait for Spotify's debounced queue stream (~500ms) to reflect the new track(s).
+                let allFound = false;
+                const retryDelays = [350, 550, 700];
+                for (const delay of retryDelays) {
+                    await new Promise(r => setTimeout(r, delay));
+                    if (pendingQueueRestore.current.length > 0 || restoringQueue.current || songTransitioning.current) {
+                        allFound = true;
+                        break;
+                    }
+                    const current = await getQueue();
+                    const present = new Set(current.map(t => t.uri));
+                    if (uriArray.every(u => present.has(u))) {
+                        allFound = true;
+                        break;
+                    }
+                }
+
                 // Reset dirty flag so the newly added track is fetched from Spotify
                 queueUserOrdered.current = 0;
-                setTimeout(refreshQueue, 500); 
-            } catch { 
-                Spicetify.showNotification('Failed to add to queue', true); 
+                await refreshQueue();
+
+                if (allFound) {
+                    Spicetify.showNotification(
+                        requestedBy
+                            ? `${attr.name} added ${uriArray.length > 1 ? `${uriArray.length} tracks` : 'a track'} to Jam!`
+                            : (uriArray.length > 1 ? `Added ${uriArray.length} tracks!` : 'Added!')
+                    );
+                    sendAck(true);
+                } else {
+                    const reason = 'Spotify did not add the track to the host queue — make sure a song is loaded/playing';
+                    Spicetify.showNotification(reason, true);
+                    sendAck(false, reason);
+                }
+            } catch (err: any) {
+                const msg = err?.message || 'Failed to add to queue';
+                Spicetify.showNotification(requestedBy ? `Failed to add requested track: ${msg}` : 'Failed to add to queue', true);
+                sendAck(false, msg);
             }
         } else { 
             const c = hostConn(); 
@@ -579,7 +659,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
                     // Send our identity so the host can show who added this track
                     addedBy: { name: cachedUser.current.name, image: cachedUser.current.image }
                 }));
-                Spicetify.showNotification(uriArray.length > 1 ? `Requested ${uriArray.length} tracks!` : 'Requested!'); 
+                Spicetify.showNotification(uriArray.length > 1 ? `Adding ${uriArray.length} tracks to Jam…` : 'Adding to Jam…'); 
             } else {
                 Spicetify.showNotification('Not connected to host — try rejoining the Jam', true);
             }
@@ -844,6 +924,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
         switch (d.type) {
             case 'JOIN':
                 if (!r.isHost) return;
+                if (conn.peer) conns.current.set(conn.peer, conn);
                 memberRegistry.current.set(conn.peer, { name: d.name || 'Listener', image: d.image || '' });
                 const all = buildMembers(); 
                 setMembers(all);
@@ -1012,14 +1093,23 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
             case 'PS': if (!r.isHost) { setIsPlaying(d.p); if (d.pos !== undefined) setProgress(d.pos); if (d.dur !== undefined) setDuration(d.dur); } break;
             case 'ADD_Q':
                 if (r.isHost) {
-                    // Store who added this track before handing off to addToQueue
-                    if (d.addedBy && d.uri) {
-                        addedByMap.current.set(d.uri, {
-                            name: d.addedBy.name || memberRegistry.current.get(conn.peer)?.name || 'Guest',
-                            image: d.addedBy.image || memberRegistry.current.get(conn.peer)?.image || ''
-                        });
+                    const guestMeta = {
+                        name: d.addedBy?.name || memberRegistry.current.get(conn.peer)?.name || 'Guest',
+                        image: d.addedBy?.image || memberRegistry.current.get(conn.peer)?.image || ''
+                    };
+                    addToQueue(d.uri, guestMeta, conn);
+                }
+                break;
+            case 'ADD_Q_ACK':
+                if (!r.isHost) {
+                    if (d.ok) {
+                        Spicetify.showNotification('✅ Added to Jam queue!');
+                    } else {
+                        Spicetify.showNotification(
+                            d.error ? `Could not add to Jam: ${d.error}` : 'Could not add song to host queue',
+                            true
+                        );
                     }
-                    addToQueue(d.uri);
                 }
                 break;
             case 'RM_Q': if (r.isHost) removeFromQueue(d.uri, d.uid); break;
@@ -1055,6 +1145,7 @@ export const JamProvider: React.FC<{ children: React.ReactNode; onInvite: () => 
     onDataRef.current = onData;
 
     const setupConn = useCallback((conn: DataConnection) => {
+        if (conn.open) conns.current.set(conn.peer, conn);
         conn.on('open', () => conns.current.set(conn.peer, conn));
         // Dispatch through the stable ref so that existing connections
         // always call the latest onData even after re-renders update it.
